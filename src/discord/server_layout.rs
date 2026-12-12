@@ -12,7 +12,8 @@ use tracing::{info, warn};
 use super::DiscordError;
 use crate::layout::{
     ChannelKind, Drift, Existing, Layout, Overwrites, Purpose, RoleDirectory, Target,
-    channel_drift, comparable, match_layout, overwrite_drift, permission_names,
+    channel_drift, comparable, effective_permissions, match_layout, overwrite_drift,
+    permission_names,
 };
 
 /// What a layout run should do.
@@ -199,6 +200,11 @@ struct Inspection {
     names: BTreeMap<u64, String>,
     existing: Vec<Existing>,
     missing_permissions: Option<String>,
+    /// The bot's server-wide permissions, its roles, and its user ID, for
+    /// working out what it may do inside a category.
+    bot_base: u64,
+    bot_roles: Vec<u64>,
+    bot_user: u64,
 }
 
 /// One layout run's shared inputs.
@@ -282,6 +288,9 @@ impl ServerLayout {
             names,
             existing,
             missing_permissions,
+            bot_base: bot_permissions.bits(),
+            bot_roles: member.roles.iter().map(|r| r.get()).collect(),
+            bot_user: me.id.get(),
         })
     }
 
@@ -346,6 +355,7 @@ impl ServerLayout {
         };
         let label = format!("category {}", category.name);
         if let Some(&id) = pass.matches.categories.get(&ci) {
+            self.check_category_permissions(pass, report, ci, want.as_ref(), id);
             if let (Some(want), Some(have)) = (&want, pass.by_id.get(&id)) {
                 let drift = overwrite_drift(&have.overwrites, want);
                 if !drift.is_empty() {
@@ -388,6 +398,41 @@ impl ServerLayout {
                 report.errors.push(format!("creating {label}: {e}"));
                 None
             }
+        }
+    }
+
+    /// Discord lets the bot set a permission on a channel only if the bot
+    /// holds it in the channel's category too. Reports what is missing there,
+    /// judged by the category's overwrites as they will be after an apply.
+    fn check_category_permissions(
+        &self,
+        pass: &Pass<'_>,
+        report: &mut Report,
+        ci: usize,
+        want: Option<&Overwrites>,
+        id: u64,
+    ) {
+        let category = &self.layout.categories[ci];
+        let Some(overwrites) = want.or_else(|| pass.by_id.get(&id).map(|e| &e.overwrites)) else {
+            return;
+        };
+        let inspection = pass.inspection;
+        let effective = effective_permissions(
+            inspection.bot_base,
+            overwrites,
+            inspection.directory.everyone,
+            &inspection.bot_roles,
+            inspection.bot_user,
+        );
+        let needed = comparable(category.channel_permissions()) | Permissions::MANAGE_ROLES.bits();
+        let missing = needed & !effective;
+        if missing != 0 {
+            report.errors.push(format!(
+                "category {}: the bot lacks {} inside this category, so it cannot set them on its \
+                 channels. Give @bot an allow for them in the category's permissions.",
+                category.name,
+                permission_names(missing)
+            ));
         }
     }
 

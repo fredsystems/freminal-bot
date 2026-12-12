@@ -71,6 +71,33 @@ permissions = [
 
 [[category]]
 name = "GitHub"
+# Managed because Discord lets the bot set a permission on a channel only if
+# it holds that permission in the channel's category: the bot needs its own
+# allow here. Channels in this category list their full overwrites anyway.
+permissions = [
+  { role = "@everyone", allow = [
+    "VIEW_CHANNEL",
+    "READ_MESSAGE_HISTORY",
+    "ADD_REACTIONS",
+  ], deny = [
+    "SEND_MESSAGES",
+    "CREATE_PUBLIC_THREADS",
+    "CREATE_PRIVATE_THREADS",
+  ] },
+  { role = "@bot", allow = [
+    "VIEW_CHANNEL",
+    "SEND_MESSAGES",
+    "SEND_MESSAGES_IN_THREADS",
+    "EMBED_LINKS",
+    "READ_MESSAGE_HISTORY",
+    "ADD_REACTIONS",
+    "MANAGE_THREADS",
+    "CREATE_PUBLIC_THREADS",
+    "CREATE_PRIVATE_THREADS",
+    "PIN_MESSAGES",
+    "MANAGE_ROLES",
+  ] },
+]
 
 # Forums: the bot creates the posts; members can reply in them. The bot locks
 # closed items' posts, so replies cannot reopen them.

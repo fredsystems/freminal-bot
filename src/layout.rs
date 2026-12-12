@@ -512,6 +512,47 @@ pub fn overwrite_drift(have: &Overwrites, want: &Overwrites) -> Vec<Drift> {
         .collect()
 }
 
+/// A member's permissions under a set of overwrites, following Discord's
+/// order: base, then `@everyone`, then the member's roles (denies before
+/// allows), then the member's own overwrite.
+#[must_use]
+pub fn effective_permissions(
+    base: u64,
+    overwrites: &Overwrites,
+    everyone: u64,
+    roles: &[u64],
+    member: u64,
+) -> u64 {
+    if base & Permissions::ADMINISTRATOR.bits() != 0 {
+        return u64::MAX;
+    }
+    let mut perms = base;
+    if let Some((allow, deny)) = overwrites.get(&Target::Role(everyone)) {
+        perms = (perms & !deny) | allow;
+    }
+    let (allow, deny) = roles
+        .iter()
+        .filter_map(|role| overwrites.get(&Target::Role(*role)))
+        .fold((0, 0), |(a, d), (ra, rd)| (a | ra, d | rd));
+    perms = (perms & !deny) | allow;
+    if let Some((allow, deny)) = overwrites.get(&Target::Member(member)) {
+        perms = (perms & !deny) | allow;
+    }
+    perms
+}
+
+impl CategorySpec {
+    /// Every permission bit this category's channels grant or deny. Discord
+    /// requires the bot to hold each of them in the category itself.
+    #[must_use]
+    pub fn channel_permissions(&self) -> u64 {
+        self.channels
+            .iter()
+            .flat_map(|c| c.permissions.iter())
+            .fold(0, |acc, o| acc | o.allow | o.deny)
+    }
+}
+
 /// Everything about one existing channel that differs from its spec.
 #[must_use]
 pub fn channel_drift(
@@ -811,6 +852,32 @@ name = "stray"
                 .filter(|d| **d == Drift::Parent)
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn effective_permissions_follow_discords_order() {
+        let base = view() | send();
+        let everyone = 1;
+        let mut ow = Overwrites::new();
+        ow.insert(Target::Role(everyone), (0, send()));
+        assert_eq!(effective_permissions(base, &ow, everyone, &[7], 9), view());
+        ow.insert(Target::Role(7), (send(), 0));
+        assert_eq!(
+            effective_permissions(base, &ow, everyone, &[7], 9),
+            base,
+            "role allow beats @everyone deny"
+        );
+        ow.insert(Target::Member(9), (0, view()));
+        assert_eq!(
+            effective_permissions(base, &ow, everyone, &[7], 9),
+            send(),
+            "member overwrite last"
+        );
+        let admin = Permissions::ADMINISTRATOR.bits();
+        assert_eq!(
+            effective_permissions(admin, &ow, everyone, &[], 9),
+            u64::MAX
         );
     }
 
