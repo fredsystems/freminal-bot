@@ -1,0 +1,77 @@
+---
+name: CI
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Pre-commit and tests (Nix dev shell)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Determinate Nix
+        uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f # v3.25.0
+      - name: Use Determinate Cache
+        uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
+        with:
+          use-flakehub: false
+          use-gha-cache: false
+      # Hooks run in the dev shell rather than through `nix flake check`: the
+      # cargo-driven hooks need the crates.io registry, and the Nix sandbox
+      # has no network.
+      - name: Run checks in devShell
+        env:
+          # Lets the lychee link check use the GitHub API for github.com links.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: nix develop --impure -c pre-commit run --all-files
+      - name: Test
+        run: nix develop --impure -c cargo test --locked
+      - name: Unused dependencies
+        run: nix develop --impure -c cargo machete
+
+  nix-build:
+    name: Nix package build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Determinate Nix
+        uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f # v3.25.0
+      - name: Use Determinate Cache
+        uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
+        with:
+          use-flakehub: false
+          use-gha-cache: false
+      # The nixos repository deploys this package, so a broken build breaks
+      # deployments, not just this repository's CI.
+      - run: nix build .#freminal-bot --print-build-logs
+
+  ci-success:
+    name: CI Success
+    runs-on: ubuntu-latest
+    needs: [checks, nix-build]
+    if: always()
+    steps:
+      - name: Verify all jobs succeeded
+        run: |
+          for result in ${{ join(needs.*.result, ' ') }}; do
+            echo "job result: ${result}"
+            if [ "${result}" != "success" ]; then
+              echo "::error::a required job did not succeed"
+              exit 1
+            fi
+          done

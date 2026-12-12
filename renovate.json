@@ -1,0 +1,53 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "config:best-practices",
+    "default:pinDigestsDisabled"
+  ],
+  "lockFileMaintenance": {
+    "enabled": true,
+    "automerge": true,
+    "schedule": ["* 0 1 * *"]
+  },
+  "timezone": "Etc/UTC",
+  "schedule": ["* 0 1 * *"],
+  "enabledManagers": ["nix", "github-actions", "cargo"],
+  "prConcurrentLimit": 0,
+  "prHourlyLimit": 0,
+  "prCreation": "immediate",
+  "automerge": false,
+  "platformAutomerge": true,
+  "packageRules": [
+    {
+      "matchManagers": ["github-actions", "nix"],
+      "matchUpdateTypes": ["major", "minor", "patch", "pin"],
+      "automerge": true
+    },
+    {
+      "groupName": "discord stack",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["poise", "serenity"]
+    },
+    {
+      "groupName": "tokio stack",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["tokio", "tower"]
+    },
+    {
+      "groupName": "crypto",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["hmac", "sha2"]
+    },
+    {
+      "groupName": "tracing",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["tracing", "tracing-subscriber"]
+    },
+    {
+      "groupName": "serde",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["serde", "serde_json"]
+    }
+  ]
+}
