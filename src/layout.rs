@@ -13,18 +13,11 @@ use serde::Deserialize;
 /// The layout shipped with the bot; `LAYOUT_FILE` replaces it.
 pub const DEFAULT_LAYOUT: &str = include_str!("../layout.toml");
 
-/// Permissions newer than serenity 0.12, by Discord's name. serenity drops
-/// these bits when it reads permissions from Discord, so they can be set but
-/// not compared (see [`comparable`]).
+/// Permissions newer than serenity 0.12, by Discord's name. serenity has no
+/// constants for them, and its models drop them on read, which is why the
+/// bot reads channels and roles as raw JSON.
 const EXTRA_PERMISSIONS: &[(&str, u64)] =
     &[("PIN_MESSAGES", 1 << 51), ("BYPASS_SLOWMODE", 1 << 52)];
-
-/// The bits serenity can read back from Discord. Drift checks only look at
-/// these, or every overwrite carrying a newer permission would look drifted.
-#[must_use]
-pub const fn comparable(bits: u64) -> u64 {
-    bits & Permissions::all().bits()
-}
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum LayoutError {
@@ -490,7 +483,7 @@ pub enum Drift {
     },
 }
 
-/// Differences in the overwrite lists, comparing only bits serenity can read.
+/// Differences in the overwrite lists.
 #[must_use]
 pub fn overwrite_drift(have: &Overwrites, want: &Overwrites) -> Vec<Drift> {
     let targets: BTreeSet<Target> = have.keys().chain(want.keys()).copied().collect();
@@ -500,9 +493,7 @@ pub fn overwrite_drift(have: &Overwrites, want: &Overwrites) -> Vec<Drift> {
             let h = have.get(&target).copied();
             let w = want.get(&target).copied();
             let same = match (h, w) {
-                (Some((ha, hd)), Some((wa, wd))) => {
-                    comparable(ha) == comparable(wa) && comparable(hd) == comparable(wd)
-                }
+                (Some((ha, hd)), Some((wa, wd))) => ha == wa && hd == wd,
                 (None, None) => true,
                 _ => false,
             };
@@ -538,29 +529,6 @@ pub fn merge_overwrites(have: &Overwrites, want: &Overwrites, manageable: u64) -
             }
         })
         .collect()
-}
-
-/// Adds Manage Permissions (`MANAGE_ROLES`) to the bot's role overwrite in a
-/// non-empty overwrite list. Discord limits which bits a bot may change to
-/// those it holds in the channel, unless it has exactly this overwrite there;
-/// carrying it on every managed channel keeps later edits from getting stuck.
-#[must_use]
-pub fn with_bot_manage(mut want: Overwrites, bot_role: Option<u64>) -> Overwrites {
-    if let Some(bot) = bot_role
-        && !want.is_empty()
-    {
-        want.entry(Target::Role(bot)).or_default().0 |= Permissions::MANAGE_ROLES.bits();
-    }
-    want
-}
-
-/// Whether the bot's role already has the Manage Permissions overwrite that
-/// lifts Discord's per-channel limit on what it may change.
-#[must_use]
-pub fn has_bot_manage(have: &Overwrites, bot_role: Option<u64>) -> bool {
-    bot_role
-        .and_then(|bot| have.get(&Target::Role(bot)))
-        .is_some_and(|(allow, _)| allow & Permissions::MANAGE_ROLES.bits() != 0)
 }
 
 /// A member's permissions under a set of overwrites, following Discord's
@@ -946,21 +914,6 @@ name = "stray"
     }
 
     #[test]
-    fn bot_manage_is_added_only_to_non_empty_lists() {
-        let manage = Permissions::MANAGE_ROLES.bits();
-        assert_eq!(
-            with_bot_manage(Overwrites::new(), Some(2)),
-            Overwrites::new()
-        );
-        let want: Overwrites = std::iter::once((Target::Role(1), (0, view()))).collect();
-        let with = with_bot_manage(want, Some(2));
-        assert_eq!(with.get(&Target::Role(2)), Some(&(manage, 0)));
-        assert!(has_bot_manage(&with, Some(2)));
-        assert!(!has_bot_manage(&with, None));
-        assert!(!has_bot_manage(&Overwrites::new(), Some(2)));
-    }
-
-    #[test]
     fn effective_permissions_follow_discords_order() {
         let base = view() | send();
         let everyone = 1;
@@ -987,10 +940,11 @@ name = "stray"
     }
 
     #[test]
-    fn newer_permission_bits_never_count_as_drift() {
+    fn newer_permission_bits_count_as_drift() {
         let have: Overwrites = std::iter::once((Target::Role(2), (view(), 0))).collect();
         let want: Overwrites =
             std::iter::once((Target::Role(2), (view() | (1 << 51), 0))).collect();
-        assert_eq!(overwrite_drift(&have, &want), Vec::<Drift>::new());
+        assert_eq!(overwrite_drift(&have, &want).len(), 1);
+        assert_eq!(overwrite_drift(&want, &want), Vec::<Drift>::new());
     }
 }

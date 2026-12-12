@@ -89,6 +89,11 @@ pub struct Settings {
     #[arg(long)]
     pub check_layout: bool,
 
+    /// Create missing channels and reset permissions to the layout, then
+    /// exit. Uses only the REST API, so it is safe next to a running bot.
+    #[arg(long, conflicts_with = "check_layout")]
+    pub apply_layout: bool,
+
     /// Server layout file. Unset uses the layout built into the bot.
     #[arg(long, env = "LAYOUT_FILE")]
     pub layout_file: Option<PathBuf>,

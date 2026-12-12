@@ -92,13 +92,15 @@ fn load_layout(settings: &Settings) -> anyhow::Result<Layout> {
     Layout::parse(&text).context("invalid layout")
 }
 
-/// `--check-layout`: report against the live server and exit. Uses only the
-/// REST API, so it is safe next to a running bot.
-async fn check_layout_only(
-    settings: &Settings,
-    secrets: &Secrets,
-    layout: Layout,
-) -> anyhow::Result<()> {
+/// `--check-layout` / `--apply-layout`: run the layout once against the live
+/// server and exit. Uses only the REST API, so it is safe next to a running
+/// bot.
+async fn layout_only(settings: &Settings, secrets: &Secrets, layout: Layout) -> anyhow::Result<()> {
+    let mode = if settings.apply_layout {
+        Mode::Apply
+    } else {
+        Mode::Check
+    };
     let http = Arc::new(Http::new(secrets.discord_token.expose_secret()));
     let server_layout = ServerLayout::new(
         http,
@@ -106,15 +108,15 @@ async fn check_layout_only(
         layout,
         role_keys(settings),
     );
-    let report = server_layout.run(Mode::Check).await?;
+    let report = server_layout.run(mode).await?;
     println!("{}", report.summary());
     Ok(())
 }
 
 async fn run(settings: Settings, secrets: Secrets) -> anyhow::Result<()> {
     let layout = load_layout(&settings)?;
-    if settings.check_layout {
-        return check_layout_only(&settings, &secrets, layout).await;
+    if settings.check_layout || settings.apply_layout {
+        return layout_only(&settings, &secrets, layout).await;
     }
     let db = Db::open(&settings.database_path)
         .with_context(|| format!("opening {}", settings.database_path.display()))?;

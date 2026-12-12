@@ -3,17 +3,18 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use poise::serenity_prelude::{
-    ChannelId, ChannelType, CreateChannel, EditChannel, GuildChannel, GuildId, Http,
-    PermissionOverwrite, PermissionOverwriteType, Permissions, RoleId, UserId,
+    ChannelId, ChannelType, CreateChannel, EditChannel, GuildId, Http, LightMethod,
+    PermissionOverwrite, PermissionOverwriteType, Permissions, Request, RoleId, Route, UserId,
 };
+use serde::Deserialize;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use super::DiscordError;
 use crate::layout::{
     ChannelKind, Drift, Existing, Layout, Overwrites, Purpose, RoleDirectory, Target,
-    channel_drift, comparable, effective_permissions, has_bot_manage, match_layout,
-    merge_overwrites, overwrite_drift, permission_names, with_bot_manage,
+    channel_drift, effective_permissions, match_layout, merge_overwrites, overwrite_drift,
+    permission_names,
 };
 
 /// What a layout run should do.
@@ -102,32 +103,77 @@ impl Report {
     }
 }
 
-fn to_existing(channel: &GuildChannel) -> Existing {
+// Channels and roles are read as raw JSON rather than through serenity's
+// models: serenity 0.12 drops permission bits newer than itself (Pin
+// Messages, Bypass Slowmode), and writing back an overwrite without them
+// changes bits the bot may not hold, which Discord rejects.
+
+#[derive(Debug, Deserialize)]
+struct RawOverwrite {
+    id: String,
+    #[serde(rename = "type")]
+    kind: u8,
+    allow: String,
+    deny: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawChannel {
+    id: String,
+    name: String,
+    #[serde(rename = "type")]
+    kind: u8,
+    parent_id: Option<String>,
+    topic: Option<String>,
+    #[serde(default)]
+    permission_overwrites: Vec<RawOverwrite>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRoleTags {
+    bot_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRole {
+    id: String,
+    name: String,
+    permissions: String,
+    tags: Option<RawRoleTags>,
+}
+
+fn number(s: &str) -> Option<u64> {
+    s.parse().ok()
+}
+
+/// Discord channel types: 0 text, 4 category, 15 forum.
+fn to_existing(channel: &RawChannel) -> Option<Existing> {
     let overwrites = channel
         .permission_overwrites
         .iter()
         .filter_map(|o| {
+            let id = number(&o.id)?;
             let target = match o.kind {
-                PermissionOverwriteType::Role(id) => Target::Role(id.get()),
-                PermissionOverwriteType::Member(id) => Target::Member(id.get()),
+                0 => Target::Role(id),
+                1 => Target::Member(id),
                 _ => return None,
             };
-            Some((target, (o.allow.bits(), o.deny.bits())))
+            Some((target, (number(&o.allow)?, number(&o.deny)?)))
         })
         .collect();
-    Existing {
-        id: channel.id.get(),
+    Some(Existing {
+        id: number(&channel.id)?,
         name: channel.name.clone(),
         kind: match channel.kind {
-            ChannelType::Text => Some(ChannelKind::Text),
-            ChannelType::Forum => Some(ChannelKind::Forum),
+            0 => Some(ChannelKind::Text),
+            15 => Some(ChannelKind::Forum),
             _ => None,
         },
-        is_category: channel.kind == ChannelType::Category,
-        parent: channel.parent_id.map(ChannelId::get),
+        is_category: channel.kind == 4,
+        parent: channel.parent_id.as_deref().and_then(number),
         topic: channel.topic.clone(),
         overwrites,
-    }
+    })
 }
 
 fn to_serenity(overwrites: &Overwrites) -> Vec<PermissionOverwrite> {
@@ -169,12 +215,7 @@ fn describe(drift: &Drift, names: &BTreeMap<u64, String>) -> String {
             (Some(_), None) => format!("extra overwrite for {}", target_name(target)),
             (Some((ha, hd)), Some((wa, wd))) => {
                 let mut parts = Vec::new();
-                let (ha, hd, wa, wd) = (
-                    comparable(*ha),
-                    comparable(*hd),
-                    comparable(*wa),
-                    comparable(*wd),
-                );
+                let (ha, hd, wa, wd) = (*ha, *hd, *wa, *wd);
                 if wa & !ha != 0 {
                     parts.push(format!("should allow {}", permission_names(wa & !ha)));
                 }
@@ -220,32 +261,13 @@ struct Pass<'a> {
 
 impl Pass<'_> {
     /// The permission bits the bot may write in overwrites: those it holds.
-    /// Bits serenity cannot read (newer permissions) are always written; the
-    /// bot's own holdings of those cannot be checked either.
-    /// The bits the bot may change in one existing channel right now: those
-    /// it holds there, or everything it holds once it has the Manage
-    /// Permissions overwrite.
-    fn channel_manageable(&self, have: &Existing) -> u64 {
-        let inspection = self.inspection;
-        if has_bot_manage(&have.overwrites, inspection.directory.bot) {
-            return self.manageable();
-        }
-        let effective = effective_permissions(
-            inspection.bot_base,
-            &have.overwrites,
-            inspection.directory.everyone,
-            &inspection.bot_roles,
-            inspection.bot_user,
-        );
-        (effective & self.manageable()) | !Permissions::all().bits()
-    }
-
+    /// Discord rejects any change to a bit the bot lacks server-wide.
     const fn manageable(&self) -> u64 {
         let base = self.inspection.bot_base;
         if base & Permissions::ADMINISTRATOR.bits() != 0 {
             u64::MAX
         } else {
-            base | !Permissions::all().bits()
+            base
         }
     }
 }
@@ -285,45 +307,63 @@ impl ServerLayout {
     /// Reads the server's roles, channels and the bot's own permissions.
     async fn inspect(&self) -> Result<Inspection, DiscordError> {
         let http = &*self.http;
-        let roles = http.get_guild_roles(self.guild).await?;
+        let roles: Vec<RawRole> = http
+            .fire(Request::new(
+                Route::GuildRoles {
+                    guild_id: self.guild,
+                },
+                LightMethod::Get,
+            ))
+            .await?;
+        let channels: Vec<RawChannel> = http
+            .fire(Request::new(
+                Route::GuildChannels {
+                    guild_id: self.guild,
+                },
+                LightMethod::Get,
+            ))
+            .await?;
         let me = http.get_current_user().await?;
         let member = http.get_member(self.guild, me.id).await?;
         let everyone = self.guild.get();
-        let bot_permissions = roles
+        let bot_roles: Vec<u64> = member.roles.iter().map(|r| r.get()).collect();
+        let roles: Vec<(u64, &RawRole)> = roles
             .iter()
-            .filter(|r| r.id.get() == everyone || member.roles.contains(&r.id))
-            .fold(Permissions::empty(), |acc, r| acc | r.permissions);
-        let missing_permissions = (!bot_permissions.administrator())
+            .filter_map(|r| Some((number(&r.id)?, r)))
+            .collect();
+        let bot_base = roles
+            .iter()
+            .filter(|(id, _)| *id == everyone || bot_roles.contains(id))
+            .fold(0, |acc, (_, r)| acc | number(&r.permissions).unwrap_or(0));
+        let missing_permissions = (bot_base & Permissions::ADMINISTRATOR.bits() == 0)
             .then(|| {
-                let needed = comparable(self.layout.referenced_permissions())
+                let needed = self.layout.referenced_permissions()
                     | (Permissions::MANAGE_CHANNELS | Permissions::MANAGE_ROLES).bits();
-                needed & !bot_permissions.bits()
+                needed & !bot_base
             })
             .filter(|missing| *missing != 0)
             .map(permission_names);
+        let me_id = me.id.get().to_string();
         let directory = RoleDirectory {
             everyone,
             bot: roles
                 .iter()
-                .find(|r| r.tags.bot_id == Some(me.id))
-                .map(|r| r.id.get()),
+                .find(|(_, r)| {
+                    r.tags.as_ref().and_then(|t| t.bot_id.as_deref()) == Some(me_id.as_str())
+                })
+                .map(|(id, _)| *id),
             keys: self.role_keys.clone(),
-            names: roles.iter().map(|r| (r.name.clone(), r.id.get())).collect(),
+            names: roles.iter().map(|(id, r)| (r.name.clone(), *id)).collect(),
         };
-        let names = roles.iter().map(|r| (r.id.get(), r.name.clone())).collect();
-        let existing = http
-            .get_channels(self.guild)
-            .await?
-            .iter()
-            .map(to_existing)
-            .collect();
+        let names = roles.iter().map(|(id, r)| (*id, r.name.clone())).collect();
+        let existing = channels.iter().filter_map(to_existing).collect();
         Ok(Inspection {
             directory,
             names,
             existing,
             missing_permissions,
-            bot_base: bot_permissions.bits(),
-            bot_roles: member.roles.iter().map(|r| r.get()).collect(),
+            bot_base,
+            bot_roles,
             bot_user: me.id.get(),
         })
     }
@@ -376,12 +416,7 @@ impl ServerLayout {
         let want = match category
             .permissions
             .as_deref()
-            .map(|p| {
-                pass.inspection
-                    .directory
-                    .overwrites(p)
-                    .map(|o| with_bot_manage(o, pass.inspection.directory.bot))
-            })
+            .map(|p| pass.inspection.directory.overwrites(p))
             .transpose()
         {
             Ok(want) => want,
@@ -488,7 +523,7 @@ impl ServerLayout {
             return true;
         };
         let effective = bot_in(overwrites);
-        let needed = comparable(category.channel_permissions()) | Permissions::MANAGE_ROLES.bits();
+        let needed = category.channel_permissions() | Permissions::MANAGE_ROLES.bits();
         let missing = needed & !effective;
         if missing != 0 {
             report.errors.push(format!(
@@ -512,7 +547,7 @@ impl ServerLayout {
         let channel = &self.layout.categories[ci].channels[hi];
         let label = format!("#{}", channel.name);
         let want = match pass.inspection.directory.overwrites(&channel.permissions) {
-            Ok(want) => with_bot_manage(want, pass.inspection.directory.bot),
+            Ok(want) => want,
             Err(e) => {
                 report.errors.push(format!("{label}: {e}"));
                 return;
@@ -526,26 +561,6 @@ impl ServerLayout {
         {
             let full = merge_overwrites(&have.overwrites, &want, pass.manageable());
             let drift = channel_drift(channel, &full, parent.map(ChannelId::get), have);
-            if !drift.is_empty()
-                && pass.mode == Mode::Apply
-                && !has_bot_manage(&have.overwrites, pass.inspection.directory.bot)
-            {
-                // Step one: change only what the bot may change here today,
-                // which includes granting itself Manage Permissions. That
-                // lifts the per-channel limit for step two, the full edit.
-                let step = merge_overwrites(&have.overwrites, &want, pass.channel_manageable(have));
-                if step != have.overwrites
-                    && let Err(e) = ChannelId::new(have.id)
-                        .edit(
-                            &*self.http,
-                            EditChannel::new().permissions(to_serenity(&step)),
-                        )
-                        .await
-                {
-                    report.errors.push(format!("preparing {label}: {e}"));
-                    return;
-                }
-            }
             let want = full;
             if !drift.is_empty() {
                 let mut edit = EditChannel::new()
@@ -630,6 +645,38 @@ impl ServerLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_channels_keep_every_permission_bit() {
+        let raw: Vec<RawChannel> = serde_json::from_str(
+            r#"[
+              {"id": "10", "name": "releases", "type": 0, "parent_id": "4", "topic": null,
+               "permission_overwrites": [
+                 {"id": "1", "type": 0, "allow": "1024", "deny": "6755399441055744"},
+                 {"id": "7", "type": 1, "allow": "0", "deny": "1024"}
+               ]},
+              {"id": "4", "name": "GitHub", "type": 4, "parent_id": null},
+              {"id": "11", "name": "issues", "type": 15, "parent_id": "4", "topic": "t"},
+              {"id": "12", "name": "voice", "type": 2}
+            ]"#,
+        )
+        .unwrap();
+        let existing: Vec<Existing> = raw.iter().filter_map(to_existing).collect();
+        // 6755399441055744 = PIN_MESSAGES | BYPASS_SLOWMODE, both unknown to serenity.
+        assert_eq!(
+            existing[0].overwrites.get(&Target::Role(1)),
+            Some(&(1024, (1 << 51) | (1 << 52)))
+        );
+        assert_eq!(
+            existing[0].overwrites.get(&Target::Member(7)),
+            Some(&(0, 1024))
+        );
+        assert_eq!(existing[0].kind, Some(ChannelKind::Text));
+        assert_eq!(existing[0].parent, Some(4));
+        assert!(existing[1].is_category);
+        assert_eq!(existing[2].kind, Some(ChannelKind::Forum));
+        assert_eq!(existing[3].kind, None);
+    }
 
     #[test]
     fn report_summaries() {
