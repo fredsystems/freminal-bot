@@ -48,13 +48,16 @@ async fn sample_connection(app: &App, shards: &ShardManager) {
     if app
         .health
         .set_connection(connected, latency, Timestamp::now())
-        && !first_connection
     {
-        app.health.note(if connected {
-            "🟢 Reconnected to Discord"
-        } else {
-            "🔴 Lost the Discord connection"
-        });
+        if !first_connection {
+            app.health.note(if connected {
+                "🟢 Reconnected to Discord"
+            } else {
+                "🔴 Lost the Discord connection"
+            });
+        }
+        // Includes the first connection: the board drawn at startup still
+        // says disconnected until it is redrawn.
         refresh_status(app).await;
     }
 }
