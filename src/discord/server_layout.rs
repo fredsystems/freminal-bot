@@ -371,8 +371,8 @@ impl ServerLayout {
         };
         let label = format!("category {}", category.name);
         if let Some(&id) = pass.matches.categories.get(&ci) {
-            self.check_category_permissions(pass, report, ci, want.as_ref(), id);
-            if let (Some(want), Some(have)) = (&want, pass.by_id.get(&id)) {
+            let editable = self.check_category_permissions(pass, report, ci, want.as_ref(), id);
+            if editable && let (Some(want), Some(have)) = (&want, pass.by_id.get(&id)) {
                 let want = &merge_overwrites(&have.overwrites, want, pass.manageable());
                 let drift = overwrite_drift(&have.overwrites, want);
                 if !drift.is_empty() {
@@ -422,6 +422,7 @@ impl ServerLayout {
     /// Discord lets the bot set a permission on a channel only if the bot
     /// holds it in the channel's category too. Reports what is missing there,
     /// judged by the category's overwrites as they will be after an apply.
+    /// Returns `false` when the bot cannot edit the category at all.
     fn check_category_permissions(
         &self,
         pass: &Pass<'_>,
@@ -429,19 +430,41 @@ impl ServerLayout {
         ci: usize,
         want: Option<&Overwrites>,
         id: u64,
-    ) {
+    ) -> bool {
         let category = &self.layout.categories[ci];
-        let Some(overwrites) = want.or_else(|| pass.by_id.get(&id).map(|e| &e.overwrites)) else {
-            return;
-        };
         let inspection = pass.inspection;
-        let effective = effective_permissions(
-            inspection.bot_base,
-            overwrites,
-            inspection.directory.everyone,
-            &inspection.bot_roles,
-            inspection.bot_user,
-        );
+        let bot_in = |overwrites: &Overwrites| {
+            effective_permissions(
+                inspection.bot_base,
+                overwrites,
+                inspection.directory.everyone,
+                &inspection.bot_roles,
+                inspection.bot_user,
+            )
+        };
+        // Editing the category at all needs these in it, as it is now. No
+        // layout run can grant them: that would itself be such an edit.
+        let to_edit =
+            (Permissions::VIEW_CHANNEL | Permissions::MANAGE_CHANNELS | Permissions::MANAGE_ROLES)
+                .bits();
+        if let Some(existing) = pass.by_id.get(&id) {
+            let missing = to_edit & !bot_in(&existing.overwrites);
+            if missing != 0 {
+                report.errors.push(format!(
+                    "category {}: the bot cannot edit it or its channels' permissions, because it \
+                     lacks {} there. Fix once by hand: Edit Category → Permissions → add the bot's \
+                     role and allow View Channels, Manage Channels and Manage Permissions (Manage Roles, \
+                     in channel settings); then run /layout apply again.",
+                    category.name,
+                    permission_names(missing)
+                ));
+                return false;
+            }
+        }
+        let Some(overwrites) = want.or_else(|| pass.by_id.get(&id).map(|e| &e.overwrites)) else {
+            return true;
+        };
+        let effective = bot_in(overwrites);
         let needed = comparable(category.channel_permissions()) | Permissions::MANAGE_ROLES.bits();
         let missing = needed & !effective;
         if missing != 0 {
@@ -452,6 +475,7 @@ impl ServerLayout {
                 permission_names(missing)
             ));
         }
+        true
     }
 
     /// Finds or creates one channel and checks it against its spec.
