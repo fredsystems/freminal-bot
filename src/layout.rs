@@ -540,6 +540,29 @@ pub fn merge_overwrites(have: &Overwrites, want: &Overwrites, manageable: u64) -
         .collect()
 }
 
+/// Adds Manage Permissions (`MANAGE_ROLES`) to the bot's role overwrite in a
+/// non-empty overwrite list. Discord limits which bits a bot may change to
+/// those it holds in the channel, unless it has exactly this overwrite there;
+/// carrying it on every managed channel keeps later edits from getting stuck.
+#[must_use]
+pub fn with_bot_manage(mut want: Overwrites, bot_role: Option<u64>) -> Overwrites {
+    if let Some(bot) = bot_role
+        && !want.is_empty()
+    {
+        want.entry(Target::Role(bot)).or_default().0 |= Permissions::MANAGE_ROLES.bits();
+    }
+    want
+}
+
+/// Whether the bot's role already has the Manage Permissions overwrite that
+/// lifts Discord's per-channel limit on what it may change.
+#[must_use]
+pub fn has_bot_manage(have: &Overwrites, bot_role: Option<u64>) -> bool {
+    bot_role
+        .and_then(|bot| have.get(&Target::Role(bot)))
+        .is_some_and(|(allow, _)| allow & Permissions::MANAGE_ROLES.bits() != 0)
+}
+
 /// A member's permissions under a set of overwrites, following Discord's
 /// order: base, then `@everyone`, then the member's roles (denies before
 /// allows), then the member's own overwrite.
@@ -920,6 +943,21 @@ name = "stray"
             overwrite_drift(&have, &merge_overwrites(&have, &have, manageable)),
             Vec::<Drift>::new()
         );
+    }
+
+    #[test]
+    fn bot_manage_is_added_only_to_non_empty_lists() {
+        let manage = Permissions::MANAGE_ROLES.bits();
+        assert_eq!(
+            with_bot_manage(Overwrites::new(), Some(2)),
+            Overwrites::new()
+        );
+        let want: Overwrites = std::iter::once((Target::Role(1), (0, view()))).collect();
+        let with = with_bot_manage(want, Some(2));
+        assert_eq!(with.get(&Target::Role(2)), Some(&(manage, 0)));
+        assert!(has_bot_manage(&with, Some(2)));
+        assert!(!has_bot_manage(&with, None));
+        assert!(!has_bot_manage(&Overwrites::new(), Some(2)));
     }
 
     #[test]

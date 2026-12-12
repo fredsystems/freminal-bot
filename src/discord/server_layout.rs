@@ -12,8 +12,8 @@ use tracing::{info, warn};
 use super::DiscordError;
 use crate::layout::{
     ChannelKind, Drift, Existing, Layout, Overwrites, Purpose, RoleDirectory, Target,
-    channel_drift, comparable, effective_permissions, match_layout, merge_overwrites,
-    overwrite_drift, permission_names,
+    channel_drift, comparable, effective_permissions, has_bot_manage, match_layout,
+    merge_overwrites, overwrite_drift, permission_names, with_bot_manage,
 };
 
 /// What a layout run should do.
@@ -222,6 +222,24 @@ impl Pass<'_> {
     /// The permission bits the bot may write in overwrites: those it holds.
     /// Bits serenity cannot read (newer permissions) are always written; the
     /// bot's own holdings of those cannot be checked either.
+    /// The bits the bot may change in one existing channel right now: those
+    /// it holds there, or everything it holds once it has the Manage
+    /// Permissions overwrite.
+    fn channel_manageable(&self, have: &Existing) -> u64 {
+        let inspection = self.inspection;
+        if has_bot_manage(&have.overwrites, inspection.directory.bot) {
+            return self.manageable();
+        }
+        let effective = effective_permissions(
+            inspection.bot_base,
+            &have.overwrites,
+            inspection.directory.everyone,
+            &inspection.bot_roles,
+            inspection.bot_user,
+        );
+        (effective & self.manageable()) | !Permissions::all().bits()
+    }
+
     const fn manageable(&self) -> u64 {
         let base = self.inspection.bot_base;
         if base & Permissions::ADMINISTRATOR.bits() != 0 {
@@ -358,7 +376,12 @@ impl ServerLayout {
         let want = match category
             .permissions
             .as_deref()
-            .map(|p| pass.inspection.directory.overwrites(p))
+            .map(|p| {
+                pass.inspection
+                    .directory
+                    .overwrites(p)
+                    .map(|o| with_bot_manage(o, pass.inspection.directory.bot))
+            })
             .transpose()
         {
             Ok(want) => want,
@@ -489,7 +512,7 @@ impl ServerLayout {
         let channel = &self.layout.categories[ci].channels[hi];
         let label = format!("#{}", channel.name);
         let want = match pass.inspection.directory.overwrites(&channel.permissions) {
-            Ok(want) => want,
+            Ok(want) => with_bot_manage(want, pass.inspection.directory.bot),
             Err(e) => {
                 report.errors.push(format!("{label}: {e}"));
                 return;
@@ -501,8 +524,29 @@ impl ServerLayout {
             .get(&(ci, hi))
             .and_then(|id| pass.by_id.get(id))
         {
-            let want = merge_overwrites(&have.overwrites, &want, pass.manageable());
-            let drift = channel_drift(channel, &want, parent.map(ChannelId::get), have);
+            let full = merge_overwrites(&have.overwrites, &want, pass.manageable());
+            let drift = channel_drift(channel, &full, parent.map(ChannelId::get), have);
+            if !drift.is_empty()
+                && pass.mode == Mode::Apply
+                && !has_bot_manage(&have.overwrites, pass.inspection.directory.bot)
+            {
+                // Step one: change only what the bot may change here today,
+                // which includes granting itself Manage Permissions. That
+                // lifts the per-channel limit for step two, the full edit.
+                let step = merge_overwrites(&have.overwrites, &want, pass.channel_manageable(have));
+                if step != have.overwrites
+                    && let Err(e) = ChannelId::new(have.id)
+                        .edit(
+                            &*self.http,
+                            EditChannel::new().permissions(to_serenity(&step)),
+                        )
+                        .await
+                {
+                    report.errors.push(format!("preparing {label}: {e}"));
+                    return;
+                }
+            }
+            let want = full;
             if !drift.is_empty() {
                 let mut edit = EditChannel::new()
                     .name(channel.name.clone())
