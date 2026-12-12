@@ -453,8 +453,8 @@ impl ServerLayout {
                 report.errors.push(format!(
                     "category {}: the bot cannot edit it or its channels' permissions, because it \
                      lacks {} there. Fix once by hand: Edit Category → Permissions → add the bot's \
-                     role and allow View Channels, Manage Channels and Manage Permissions (Manage Roles, \
-                     in channel settings); then run /layout apply again.",
+                     role and allow View Channels, Manage Channels and Manage Permissions (the channel-settings \
+                     name for Manage Roles); then run /layout apply again.",
                     category.name,
                     permission_names(missing)
                 ));
