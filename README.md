@@ -21,9 +21,9 @@ contributors roles for what they have done.
   creates missing ones at startup and reports drift; `/layout apply` fixes it.
 - **Welcome and help**: a welcome message for new members, and a pinned,
   self-updating command list in the commands channel.
-- **Status board**: a live status message in an admin channel (Discord
-  connection, last reconcile, last webhook, errors) plus a line per notable
-  event. `/healthz` fails once Discord has been unreachable for 5 minutes, so
+- **Status board**: a live status message alone in `#bot-status` (Discord
+  connection, last reconcile, last webhook, errors), and a line per notable
+  event in `#bot-log`. `/healthz` fails once Discord has been unreachable for 5 minutes, so
   an external probe catches a dead bot.
 
 ## Roles

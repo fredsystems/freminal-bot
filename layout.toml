@@ -248,7 +248,7 @@ permissions = [
 [[category.channel]]
 name = "bot-status"
 purpose = "status"
-topic = "freminal-bot's live status and notable events."
+topic = "freminal-bot's live status. Events are in #bot-log."
 permissions = [
   { role = "@everyone", deny = ["VIEW_CHANNEL"] },
   { role = "admin", allow = ["VIEW_CHANNEL", "READ_MESSAGE_HISTORY"] },
@@ -258,5 +258,20 @@ permissions = [
     "EMBED_LINKS",
     "READ_MESSAGE_HISTORY",
     "PIN_MESSAGES",
+  ] },
+]
+
+[[category.channel]]
+name = "bot-log"
+purpose = "log"
+topic = "freminal-bot events: starts, layout changes, failures."
+permissions = [
+  { role = "@everyone", deny = ["VIEW_CHANNEL"] },
+  { role = "admin", allow = ["VIEW_CHANNEL", "READ_MESSAGE_HISTORY"] },
+  { role = "@bot", allow = [
+    "VIEW_CHANNEL",
+    "SEND_MESSAGES",
+    "EMBED_LINKS",
+    "READ_MESSAGE_HISTORY",
   ] },
 ]

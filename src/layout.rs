@@ -64,8 +64,10 @@ pub enum Purpose {
     Welcome,
     /// Where members run commands; holds the pinned help message.
     BotCommands,
-    /// The bot's own status board.
+    /// The bot's live status message, alone so it stays in view.
     Status,
+    /// The bot's event notes: starts, applies, failures.
+    Log,
 }
 
 impl Purpose {
@@ -75,6 +77,7 @@ impl Purpose {
             Self::Welcome => "welcome",
             Self::BotCommands => "bot_commands",
             Self::Status => "status",
+            Self::Log => "log",
         }
     }
 }
@@ -512,6 +515,31 @@ pub fn overwrite_drift(have: &Overwrites, want: &Overwrites) -> Vec<Drift> {
         .collect()
 }
 
+/// The overwrites the bot can actually write: `want` for every permission in
+/// `manageable` (the bits the bot holds), and whatever `have` already says for
+/// the rest. Discord rejects any change, including removing a deny, to a
+/// permission the bot does not hold, so those bits are carried over as they
+/// are. An overwrite the layout does not list survives only as far as it
+/// carries such bits.
+#[must_use]
+pub fn merge_overwrites(have: &Overwrites, want: &Overwrites, manageable: u64) -> Overwrites {
+    let targets: BTreeSet<Target> = have.keys().chain(want.keys()).copied().collect();
+    targets
+        .into_iter()
+        .filter_map(|target| {
+            let (ha, hd) = have.get(&target).copied().unwrap_or_default();
+            let kept = (ha & !manageable, hd & !manageable);
+            match want.get(&target) {
+                Some((wa, wd)) => Some((
+                    target,
+                    ((wa & manageable) | kept.0, (wd & manageable) | kept.1),
+                )),
+                None => (kept != (0, 0)).then_some((target, kept)),
+            }
+        })
+        .collect()
+}
+
 /// A member's permissions under a set of overwrites, following Discord's
 /// order: base, then `@everyone`, then the member's roles (denies before
 /// allows), then the member's own overwrite.
@@ -647,9 +675,14 @@ permissions = [{ role = "admin", allow = ["VIEW_CHANNEL"] }]
             .collect();
         assert_eq!(
             purposes,
-            [Purpose::Welcome, Purpose::BotCommands, Purpose::Status]
-                .into_iter()
-                .collect()
+            [
+                Purpose::Welcome,
+                Purpose::BotCommands,
+                Purpose::Status,
+                Purpose::Log
+            ]
+            .into_iter()
+            .collect()
         );
     }
 
@@ -852,6 +885,40 @@ name = "stray"
                 .filter(|d| **d == Drift::Parent)
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn merging_keeps_bits_the_bot_cannot_change() {
+        let webhooks = Permissions::MANAGE_WEBHOOKS.bits();
+        let manageable = view() | send();
+        let have: Overwrites = [
+            (Target::Role(1), (0, send() | webhooks)),
+            (Target::Role(2), (view(), 0)),
+            (Target::Member(3), (0, webhooks)),
+        ]
+        .into_iter()
+        .collect();
+        let want: Overwrites = std::iter::once((Target::Role(1), (view(), 0))).collect();
+        let merged = merge_overwrites(&have, &want, manageable);
+        assert_eq!(
+            merged.get(&Target::Role(1)),
+            Some(&(view(), webhooks)),
+            "deny of webhooks kept"
+        );
+        assert_eq!(
+            merged.get(&Target::Role(2)),
+            None,
+            "unlisted, fully manageable: removed"
+        );
+        assert_eq!(
+            merged.get(&Target::Member(3)),
+            Some(&(0, webhooks)),
+            "unlisted, unmanageable: kept"
+        );
+        assert_eq!(
+            overwrite_drift(&have, &merge_overwrites(&have, &have, manageable)),
+            Vec::<Drift>::new()
         );
     }
 

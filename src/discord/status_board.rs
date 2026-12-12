@@ -1,4 +1,5 @@
-//! The status channel: a live status message plus a line per notable event.
+//! The status board: a live status message in the status channel, and a line
+//! per notable event in the log channel (or the status channel without one).
 
 use std::{sync::Arc, time::Duration};
 
@@ -93,7 +94,8 @@ pub async fn post_now(app: &App, note: &str) {
 }
 
 async fn post_note(app: &App, note: &str) {
-    let Some(channel) = app.channels.read().await.status else {
+    let channels = *app.channels.read().await;
+    let Some(channel) = channels.log.or(channels.status) else {
         return;
     };
     let text = format!("<t:{}:T> {note}", Timestamp::now().as_second());

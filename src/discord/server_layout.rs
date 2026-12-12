@@ -12,8 +12,8 @@ use tracing::{info, warn};
 use super::DiscordError;
 use crate::layout::{
     ChannelKind, Drift, Existing, Layout, Overwrites, Purpose, RoleDirectory, Target,
-    channel_drift, comparable, effective_permissions, match_layout, overwrite_drift,
-    permission_names,
+    channel_drift, comparable, effective_permissions, match_layout, merge_overwrites,
+    overwrite_drift, permission_names,
 };
 
 /// What a layout run should do.
@@ -33,6 +33,7 @@ pub struct SpecialChannels {
     pub welcome: Option<ChannelId>,
     pub bot_commands: Option<ChannelId>,
     pub status: Option<ChannelId>,
+    pub log: Option<ChannelId>,
 }
 
 impl SpecialChannels {
@@ -41,6 +42,7 @@ impl SpecialChannels {
             Purpose::Welcome => self.welcome = Some(id),
             Purpose::BotCommands => self.bot_commands = Some(id),
             Purpose::Status => self.status = Some(id),
+            Purpose::Log => self.log = Some(id),
         }
     }
 }
@@ -216,6 +218,20 @@ struct Pass<'a> {
     matches: crate::layout::Matches,
 }
 
+impl Pass<'_> {
+    /// The permission bits the bot may write in overwrites: those it holds.
+    /// Bits serenity cannot read (newer permissions) are always written; the
+    /// bot's own holdings of those cannot be checked either.
+    const fn manageable(&self) -> u64 {
+        let base = self.inspection.bot_base;
+        if base & Permissions::ADMINISTRATOR.bits() != 0 {
+            u64::MAX
+        } else {
+            base | !Permissions::all().bits()
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ServerLayout {
     http: Arc<Http>,
@@ -357,6 +373,7 @@ impl ServerLayout {
         if let Some(&id) = pass.matches.categories.get(&ci) {
             self.check_category_permissions(pass, report, ci, want.as_ref(), id);
             if let (Some(want), Some(have)) = (&want, pass.by_id.get(&id)) {
+                let want = &merge_overwrites(&have.overwrites, want, pass.manageable());
                 let drift = overwrite_drift(&have.overwrites, want);
                 if !drift.is_empty() {
                     let described = drift
@@ -383,7 +400,8 @@ impl ServerLayout {
         }
         let mut builder = CreateChannel::new(category.name.clone()).kind(ChannelType::Category);
         if let Some(want) = &want {
-            builder = builder.permissions(to_serenity(want));
+            let want = merge_overwrites(&Overwrites::new(), want, pass.manageable());
+            builder = builder.permissions(to_serenity(&want));
         }
         if ci == 0 {
             builder = builder.position(0);
@@ -459,6 +477,7 @@ impl ServerLayout {
             .get(&(ci, hi))
             .and_then(|id| pass.by_id.get(id))
         {
+            let want = merge_overwrites(&have.overwrites, &want, pass.manageable());
             let drift = channel_drift(channel, &want, parent.map(ChannelId::get), have);
             if !drift.is_empty() {
                 let mut edit = EditChannel::new()
@@ -489,6 +508,7 @@ impl ServerLayout {
             report.missing.push(label);
             None
         } else {
+            let want = merge_overwrites(&Overwrites::new(), &want, pass.manageable());
             let mut builder = CreateChannel::new(channel.name.clone())
                 .kind(channel_type(channel.kind))
                 .permissions(to_serenity(&want));
