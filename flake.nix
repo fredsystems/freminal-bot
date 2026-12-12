@@ -27,9 +27,20 @@
           overlays = [ precommit.overlays.rust ];
         };
 
-      # The one Rust toolchain, from rust-toolchain.toml: package build, dev
-      # shell and lint hooks.
+      # The Rust toolchain from rust-toolchain.toml, for the dev shell and lint
+      # hooks.
       rustToolchainFor = system: (pkgsFor system).rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+
+      # The same channel with the minimal profile, for the package build. The
+      # full toolchain carries rust-src, and panic locations in std then embed
+      # its store path in the binary, which makes the whole toolchain a runtime
+      # dependency of the package.
+      buildToolchainFor =
+        system:
+        (pkgsFor system).rust-bin.fromRustupToolchain {
+          inherit ((lib.importTOML ./rust-toolchain.toml).toolchain) channel;
+          profile = "minimal";
+        };
     in
     {
       overlays.default = final: _prev: {
@@ -42,10 +53,10 @@
         system:
         let
           pkgs = pkgsFor system;
-          rustToolchain = rustToolchainFor system;
+          buildToolchain = buildToolchainFor system;
           rustPlatform = pkgs.makeRustPlatform {
-            cargo = rustToolchain;
-            rustc = rustToolchain;
+            cargo = buildToolchain;
+            rustc = buildToolchain;
           };
         in
         rec {
@@ -68,6 +79,8 @@
             # rusqlite's `bundled` feature on. Give it nixpkgs' SQLite.
             nativeBuildInputs = [ pkgs.pkg-config ];
             buildInputs = [ pkgs.sqlite ];
+            # Fails the build if the binary ever references the compiler again.
+            disallowedReferences = [ buildToolchain ];
             meta = {
               description = "Discord bot for the Freminal project: GitHub forum sync, release feeds and contributor roles";
               homepage = "https://github.com/fredsystems/freminal-bot";
