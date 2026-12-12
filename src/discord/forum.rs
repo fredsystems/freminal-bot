@@ -2,6 +2,8 @@
 //!
 //! A post's tag shows its state; closed items are archived, so the forum's
 //! active list is the open work. Replies in the thread record what happened.
+//! Closed posts are also locked: members may reply in open posts, and a reply
+//! to an archived but unlocked post would reopen it.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -229,7 +231,7 @@ impl Forums {
         // can be archived too, by Discord's inactivity timer, so this is
         // unconditional rather than based on the stored status.
         thread
-            .edit_thread(&self.http, EditThread::new().archived(false))
+            .edit_thread(&self.http, EditThread::new().archived(false).locked(false))
             .await?;
         if content_changed {
             // A forum post's starter message has the same ID as its thread.
@@ -260,7 +262,8 @@ impl Forums {
                 EditThread::new()
                     .name(view.name.clone())
                     .applied_tags(tags.for_status(view.status))
-                    .archived(!view.status.is_open()),
+                    .archived(!view.status.is_open())
+                    .locked(!view.status.is_open()),
             )
             .await?;
         self.db
@@ -297,7 +300,7 @@ impl Forums {
         let archived = !item.status.is_open();
         let result = async {
             thread
-                .edit_thread(&self.http, EditThread::new().archived(false))
+                .edit_thread(&self.http, EditThread::new().archived(false).locked(false))
                 .await?;
             thread
                 .send_message(
@@ -309,7 +312,7 @@ impl Forums {
                 .await?;
             if archived {
                 thread
-                    .edit_thread(&self.http, EditThread::new().archived(true))
+                    .edit_thread(&self.http, EditThread::new().archived(true).locked(true))
                     .await?;
             }
             Ok::<(), serenity::Error>(())
@@ -348,7 +351,7 @@ impl Forums {
         };
         if archived {
             thread
-                .edit_thread(&self.http, EditThread::new().archived(false))
+                .edit_thread(&self.http, EditThread::new().archived(false).locked(false))
                 .await?;
             info!(kind = kind.key(), number, "reopened auto-archived post");
         }
