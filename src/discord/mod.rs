@@ -3,8 +3,11 @@
 pub mod commands;
 pub mod embeds;
 pub mod forum;
+pub mod managed;
 pub mod members;
 pub mod releases;
+pub mod server_layout;
+pub mod status_board;
 
 use poise::serenity_prelude::{self as serenity, ChannelId};
 

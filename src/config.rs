@@ -80,6 +80,19 @@ pub struct Settings {
     #[arg(long, env = "DISCORD_ROLE_CORE_ID")]
     pub role_core_id: Option<NonZeroU64>,
 
+    /// Role whose members may use admin commands (`/resync`, `/layout`).
+    /// Unset leaves it to Discord's command permissions (Manage Server).
+    #[arg(long, env = "DISCORD_ROLE_ADMIN_ID")]
+    pub role_admin_id: Option<NonZeroU64>,
+
+    /// Print how the server differs from the layout, change nothing, and exit.
+    #[arg(long)]
+    pub check_layout: bool,
+
+    /// Server layout file. Unset uses the layout built into the bot.
+    #[arg(long, env = "LAYOUT_FILE")]
+    pub layout_file: Option<PathBuf>,
+
     /// Issues opened (and not closed as "not planned") for Bug Reporter.
     #[arg(long, env = "THRESHOLD_BUG_REPORTER", default_value_t = 1)]
     pub threshold_bug_reporter: u32,

@@ -7,14 +7,24 @@ contributors roles for what they have done.
 - **Issues and pull requests**: one forum post per item, tagged with its
   state (`Open`, `Draft`, `Merged`, `Closed`, `Not planned`). The post's
   first message is edited as the item changes. State changes, comments and
-  reviews are posted as replies. Closed items are archived, so the forum's
-  active list is the open work, and the tags filter it.
+  reviews are posted as replies. Closed items are archived and locked, so the
+  forum's active list is the open work, and members can reply in open posts
+  only. Issues opened by bots (Renovate's dependency dashboard) are skipped.
 - **Releases and nightly builds**: one message per release in its channel,
   with download links. The newest release on each track is pinned.
 - **Contributor roles**: members link their GitHub account with `/link`
   (verified through GitHub's device flow). The bot grants roles as they
   reach each threshold and sends them a DM, plus an optional public
   shoutout.
+- **Server layout**: the categories and channels the bot manages, with their
+  complete permissions, are declared in [`layout.toml`](layout.toml). The bot
+  creates missing ones at startup and reports drift; `/layout apply` fixes it.
+- **Welcome and help**: a welcome message for new members, and a pinned,
+  self-updating command list in the commands channel.
+- **Status board**: a live status message in an admin channel (Discord
+  connection, last reconcile, last webhook, errors) plus a line per notable
+  event. `/healthz` fails once Discord has been unreachable for 5 minutes, so
+  an external probe catches a dead bot.
 
 ## Roles
 
@@ -33,15 +43,39 @@ pull request event, and for everyone once a day.
 
 ## Commands
 
-| Command      | Who           | What it does                                      |
-| ------------ | ------------- | ------------------------------------------------- |
-| `/link`      | everyone      | Link a GitHub account (device-flow code and URL)  |
-| `/unlink`    | everyone      | Remove the link and the roles it earned           |
-| `/whoami`    | everyone      | Show the linked account and progress to each role |
-| `/shoutouts` | everyone      | Turn public role announcements on or off          |
-| `/resync`    | Manage Server | Re-sync posts and releases, and recount everyone  |
+| Command         | Who      | What it does                                      |
+| --------------- | -------- | ------------------------------------------------- |
+| `/help`         | everyone | List the commands                                 |
+| `/link`         | everyone | Link a GitHub account (device-flow code and URL)  |
+| `/unlink`       | everyone | Remove the link and the roles it earned           |
+| `/whoami`       | everyone | Show the linked account and progress to each role |
+| `/shoutouts`    | everyone | Turn public role announcements on or off          |
+| `/resync`       | admins   | Re-sync posts and releases, and recount everyone  |
+| `/layout check` | admins   | Show where the server differs from the layout     |
+| `/layout apply` | admins   | Create missing channels and reset permissions     |
 
-Command replies are only visible to the person who ran them.
+Command replies are only visible to the person who ran them. Admin commands
+are shown by Discord only to members with Manage Server, and the bot also
+requires the role set by `DISCORD_ROLE_ADMIN_ID` (or server ownership).
+
+## Server layout
+
+[`layout.toml`](layout.toml) is built into the bot; `LAYOUT_FILE` replaces
+it. Each channel lists its complete permission overwrites. Roles are
+referenced as `@everyone`, `@bot`, a configured role key (`contributor`,
+`admin`, ...) or a role name. Channels are matched by name in their category,
+then by `renamed_from`, then by name anywhere, so renaming one in the file
+renames it on the server instead of creating a duplicate.
+
+At startup the bot creates whatever is missing and only reports drift, so a
+change made by hand is never silently reverted. `/layout apply` resets every
+listed channel to the file. To see the report without running the bot (safe
+next to a running instance), run `freminal-bot --check-layout`.
+
+Discord only lets the bot grant or deny permissions its own role has; the
+report lists any the role is missing. Newer permissions such as
+`PIN_MESSAGES` are set correctly but are not compared in drift checks,
+because the Discord library cannot read them back.
 
 ## How it works
 
@@ -55,7 +89,8 @@ posts that Discord archived for inactivity, and announces the newest release
 on each track. Closed history is not backfilled.
 
 State lives in one SQLite file: the post for each item, the message for each
-release, account links, role grants and cached counts.
+release, account links, role grants, cached counts, and the pinned help and
+status messages.
 
 ## Setup
 
@@ -66,25 +101,27 @@ release, account links, role grants and cached counts.
 2. Under **Bot**, enable the **Server Members Intent**. The bot uses it to
    forget links when members leave.
 3. Invite it with the OAuth2 URL generator, scopes `bot` and
-   `applications.commands`, and these permissions: View Channels, Send
-   Messages, Send Messages in Threads, Create Public Threads, Manage
-   Threads, Embed Links, Read Message History, Pin Messages (or Manage
-   Messages) and Manage Roles.
+   `applications.commands`, and these permissions: View Channels, Manage
+   Channels, Manage Roles, Send Messages, Send Messages in Threads, Create
+   Public Threads, Create Private Threads, Manage Threads, Manage Messages,
+   Embed Links, Read Message History, Add Reactions, Use Application Commands
+   and Pin Messages. The layout can only grant permissions the bot has.
 4. In **Server Settings → Roles**, drag the bot's role **above** every role
    it should grant. Discord refuses role changes otherwise.
 
 ### 2. Discord channels and roles
 
-- Create two **forum** channels, one for issues and one for pull requests.
-- Add tags to the issues forum: `Open`, `Closed`, `Not planned`.
-- Add tags to the pull requests forum: `Open`, `Draft`, `Merged`, `Closed`.
-- Two text channels for releases and nightly builds, and optionally one for
-  shoutouts.
-- The roles you want: Bug Reporter, Bug Hunter, Contributor, Core.
+- The layout creates the channels it lists, but the forums' **tags** must be
+  added by hand: `Open`, `Closed`, `Not planned` on the issues forum and
+  `Open`, `Draft`, `Merged`, `Closed` on the pull requests forum. They are
+  matched by name, ignoring case; a missing tag is logged at startup.
+- Create the roles you want: Bug Reporter, Bug Hunter, Contributor, Core, and
+  an Admin role with Manage Server (so Discord shows it the admin commands).
+- Point Discord's own join messages at the welcome channel: Server Settings →
+  Overview → System Messages Channel.
 
-Tags are matched by name, ignoring case. A missing tag is logged at startup
-and posts are created without it. With Developer Mode on (User Settings →
-Advanced), right-click a channel or role to copy its ID.
+With Developer Mode on (User Settings → Advanced), right-click a channel or
+role to copy its ID.
 
 ### 3. GitHub App
 
@@ -128,6 +165,8 @@ empty value is rejected rather than treated as unset.
 | `DISCORD_ROLE_BUG_HUNTER_ID`   | no       | unset disables the role                |
 | `DISCORD_ROLE_CONTRIBUTOR_ID`  | no       | unset disables the role                |
 | `DISCORD_ROLE_CORE_ID`         | no       | unset disables the role                |
+| `DISCORD_ROLE_ADMIN_ID`        | no       | may use admin commands                 |
+| `LAYOUT_FILE`                  | no       | replaces the built-in `layout.toml`    |
 | `THRESHOLD_BUG_REPORTER`       | no       | default 1; 0 disables                  |
 | `THRESHOLD_BUG_HUNTER`         | no       | default 3; 0 disables                  |
 | `THRESHOLD_CONTRIBUTOR`        | no       | default 1; 0 disables                  |
@@ -186,7 +225,8 @@ The flake exports `packages.<system>.freminal-bot` and a NixOS module:
 The service runs as a dynamic user with its database in
 `/var/lib/freminal-bot` and listens on `127.0.0.1:8787`. Put a TLS reverse
 proxy in front for `bot.freminal.com`, forwarding `/github/webhook`.
-`/healthz` returns `ok` for monitoring.
+`/healthz` returns `ok`, or 503 once the Discord connection has been down for
+5 minutes.
 
 ## License
 

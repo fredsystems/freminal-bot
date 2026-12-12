@@ -8,7 +8,10 @@ use poise::{
 };
 use tracing::{info, warn};
 
-use super::embeds::whoami_embed;
+use super::{
+    embeds::{HelpEntry, help_embed, whoami_embed},
+    server_layout::Mode,
+};
 use crate::{
     app::App,
     github::device::{DeviceCodes, DeviceFlowError},
@@ -24,7 +27,63 @@ const ACCENT: u32 = 0x0058_65F2;
 /// Every command, for registration.
 #[must_use]
 pub fn all() -> Vec<poise::Command<Arc<App>, Error>> {
-    vec![link(), unlink(), whoami(), shoutouts(), resync()]
+    vec![
+        help(),
+        link(),
+        unlink(),
+        whoami(),
+        shoutouts(),
+        resync(),
+        layout(),
+    ]
+}
+
+/// The `/help` lines, generated from the registered commands so they cannot
+/// drift from what actually exists. A command restricted by Discord
+/// permissions is an admin command.
+#[must_use]
+pub fn help_entries() -> Vec<HelpEntry> {
+    let mut entries = Vec::new();
+    for command in all() {
+        let admin = !command.default_member_permissions.is_empty();
+        if command.subcommands.is_empty() {
+            entries.push(HelpEntry {
+                usage: format!("/{}", command.name),
+                description: command
+                    .description
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_owned(),
+                admin,
+            });
+        }
+        for sub in &command.subcommands {
+            entries.push(HelpEntry {
+                usage: format!("/{} {}", command.name, sub.name),
+                description: sub.description.as_deref().unwrap_or_default().to_owned(),
+                admin,
+            });
+        }
+    }
+    entries
+}
+
+/// Whether the invoking member may use admin commands: the server owner, or a
+/// member of the configured Admin role. Without a configured role, Discord's
+/// own command permissions are the only gate.
+async fn is_admin(ctx: Context<'_>) -> Result<bool, Error> {
+    let Some(admin_role) = ctx.data().settings.role_admin_id else {
+        return Ok(true);
+    };
+    if let Some(guild) = ctx.partial_guild().await
+        && guild.owner_id == ctx.author().id
+    {
+        return Ok(true);
+    }
+    Ok(ctx
+        .author_member()
+        .await
+        .is_some_and(|m| m.roles.iter().any(|r| r.get() == admin_role.get())))
 }
 
 fn link_prompt(codes: &DeviceCodes) -> CreateEmbed {
@@ -179,18 +238,95 @@ pub async fn shoutouts(
     Ok(())
 }
 
+/// Show what the bot's commands do
+#[poise::command(slash_command, guild_only, ephemeral)]
+pub async fn help(ctx: Context<'_>) -> Result<(), Error> {
+    let show_admin = is_admin(ctx).await?
+        && ctx
+            .author_member()
+            .await
+            .and_then(|m| m.permissions)
+            .is_some_and(|p| p.manage_guild() || p.administrator());
+    ctx.send(
+        CreateReply::default()
+            .ephemeral(true)
+            .embed(help_embed(&help_entries(), show_admin)),
+    )
+    .await?;
+    Ok(())
+}
+
 /// Re-sync forum posts and releases with GitHub and recount every linked user
 #[poise::command(
     slash_command,
     guild_only,
     ephemeral,
-    default_member_permissions = "MANAGE_GUILD"
+    default_member_permissions = "MANAGE_GUILD",
+    check = "is_admin"
 )]
 pub async fn resync(ctx: Context<'_>) -> Result<(), Error> {
     let app = ctx.data();
     app.jobs.send(Job::Reconcile).await?;
     app.jobs.send(Job::RecountAll).await?;
     ctx.send(notice("Queued a full re-sync and recount."))
+        .await?;
+    Ok(())
+}
+
+/// Manage the server's channel layout
+#[poise::command(
+    slash_command,
+    guild_only,
+    ephemeral,
+    default_member_permissions = "MANAGE_GUILD",
+    check = "is_admin",
+    subcommands("layout_check", "layout_apply"),
+    subcommand_required
+)]
+#[allow(clippy::unused_async)]
+// poise requires every command, including a parent that only groups
+// subcommands, to be an async fn.
+pub async fn layout(_ctx: Context<'_>) -> Result<(), Error> {
+    Ok(())
+}
+
+/// Show where the server differs from the layout, without changing anything
+#[poise::command(
+    slash_command,
+    guild_only,
+    ephemeral,
+    rename = "check",
+    check = "is_admin"
+)]
+pub async fn layout_check(ctx: Context<'_>) -> Result<(), Error> {
+    run_layout(ctx, Mode::Check).await
+}
+
+/// Create missing channels and reset channel permissions to the layout
+#[poise::command(
+    slash_command,
+    guild_only,
+    ephemeral,
+    rename = "apply",
+    check = "is_admin"
+)]
+pub async fn layout_apply(ctx: Context<'_>) -> Result<(), Error> {
+    run_layout(ctx, Mode::Apply).await
+}
+
+async fn run_layout(ctx: Context<'_>, mode: Mode) -> Result<(), Error> {
+    ctx.defer_ephemeral().await?;
+    let app = ctx.data();
+    let report = app.layout.run(mode).await?;
+    *app.channels.write().await = report.channels;
+    if mode == Mode::Apply && (!report.created.is_empty() || !report.fixed.is_empty()) {
+        app.health.note(format!(
+            "🛠️ /layout apply by {}: {}",
+            ctx.author().name,
+            report.summary()
+        ));
+    }
+    ctx.send(notice(crate::text::truncate(&report.summary(), 4000)))
         .await?;
     Ok(())
 }

@@ -36,7 +36,8 @@ impl<T> From<PoisonError<T>> for DbError {
 }
 
 /// Ordered schema migrations; `PRAGMA user_version` records how many ran.
-const MIGRATIONS: &[&str] = &[r"
+const MIGRATIONS: &[&str] = &[
+    r"
     CREATE TABLE tracked_items (
         kind TEXT NOT NULL,
         number INTEGER NOT NULL,
@@ -75,7 +76,16 @@ const MIGRATIONS: &[&str] = &[r"
         delivery_id TEXT PRIMARY KEY,
         received_at INTEGER NOT NULL
     );
-"];
+",
+    r"
+    CREATE TABLE bot_messages (
+        key TEXT PRIMARY KEY,
+        channel_id INTEGER NOT NULL,
+        message_id INTEGER NOT NULL,
+        content_hash TEXT NOT NULL
+    );
+",
+];
 
 /// Webhook delivery IDs are kept this long for de-duplication.
 const DELIVERY_RETENTION_SECS: i64 = 7 * 24 * 3600;
@@ -94,6 +104,14 @@ pub struct TrackedRelease {
     pub channel_id: u64,
     pub message_id: u64,
     pub pinned: bool,
+}
+
+/// A message the bot keeps up to date in place (pinned help, status board).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotMessage {
+    pub channel_id: u64,
+    pub message_id: u64,
+    pub content_hash: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -576,6 +594,61 @@ impl Db {
         .await
     }
 
+    // ── Bot-maintained messages ──────────────────────────────────────────
+
+    pub async fn bot_message(&self, key: &'static str) -> Result<Option<BotMessage>, DbError> {
+        self.call(move |c| {
+            Ok(c.query_row(
+                "SELECT channel_id, message_id, content_hash FROM bot_messages WHERE key = ?1",
+                params![key],
+                |r| {
+                    Ok(BotMessage {
+                        channel_id: from_sql(r.get(0)?),
+                        message_id: from_sql(r.get(1)?),
+                        content_hash: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+        })
+        .await
+    }
+
+    pub async fn save_bot_message(
+        &self,
+        key: &'static str,
+        message: BotMessage,
+    ) -> Result<(), DbError> {
+        self.call(move |c| {
+            c.execute(
+                "INSERT INTO bot_messages (key, channel_id, message_id, content_hash)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (key) DO UPDATE SET
+                    channel_id = excluded.channel_id,
+                    message_id = excluded.message_id,
+                    content_hash = excluded.content_hash",
+                params![
+                    key,
+                    to_sql(message.channel_id),
+                    to_sql(message.message_id),
+                    message.content_hash
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Counts for the status board: tracked posts and linked users.
+    pub async fn counts(&self) -> Result<(u64, u64), DbError> {
+        self.call(|c| {
+            let items: i64 = c.query_row("SELECT COUNT(*) FROM tracked_items", [], |r| r.get(0))?;
+            let links: i64 = c.query_row("SELECT COUNT(*) FROM links", [], |r| r.get(0))?;
+            Ok((items.cast_unsigned(), links.cast_unsigned()))
+        })
+        .await
+    }
+
     // ── Webhook deliveries ───────────────────────────────────────────────
 
     /// Records a delivery ID. Returns `false` if it was already seen, which
@@ -771,6 +844,21 @@ mod tests {
         db.save_stats(7, stats).await.unwrap();
         assert_eq!(db.stats(7).await.unwrap(), Some(stats));
         assert_eq!(db.stats(8).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn bot_messages_round_trip_and_counts() {
+        let db = db();
+        assert_eq!(db.bot_message("help").await.unwrap(), None);
+        let message = BotMessage {
+            channel_id: 1,
+            message_id: 2,
+            content_hash: "h".into(),
+        };
+        db.save_bot_message("help", message.clone()).await.unwrap();
+        assert_eq!(db.bot_message("help").await.unwrap(), Some(message));
+        db.save_link(1, 500, "a".into()).await.unwrap();
+        assert_eq!(db.counts().await.unwrap(), (0, 1));
     }
 
     #[tokio::test]

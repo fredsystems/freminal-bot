@@ -70,6 +70,7 @@
                 ./Cargo.toml
                 ./Cargo.lock
                 ./clippy.toml
+                ./layout.toml
                 ./src
               ];
             };

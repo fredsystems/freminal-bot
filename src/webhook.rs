@@ -21,6 +21,7 @@ use crate::{
         event::{Event, EventKind},
         signature,
     },
+    health::Health,
     jobs::{Job, Jobs},
 };
 
@@ -34,14 +35,25 @@ pub struct WebhookState {
     pub secret: Arc<SecretString>,
     pub jobs: Jobs,
     pub db: Db,
+    pub health: Arc<Health>,
 }
 
 pub fn router(state: WebhookState) -> Router {
     Router::new()
         .route(WEBHOOK_PATH, post(receive))
-        .route("/healthz", get(|| async { "ok" }))
+        .route("/healthz", get(healthz))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(state)
+}
+
+/// `ok`, or 503 once the Discord connection has been down too long; probed by
+/// the fleet's blackbox exporter.
+async fn healthz(State(state): State<WebhookState>) -> (StatusCode, &'static str) {
+    if state.health.is_healthy(jiff::Timestamp::now()) {
+        (StatusCode::OK, "ok")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "disconnected from Discord")
+    }
 }
 
 fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -98,6 +110,9 @@ async fn receive(State(state): State<WebhookState>, headers: HeaderMap, body: By
         }
     }
 
+    state
+        .health
+        .record_webhook(event_name, jiff::Timestamp::now());
     debug!(event = event_name, delivery = %delivery, "queued webhook event");
     match state.jobs.send(Job::Event(Box::new(event))).await {
         Ok(()) => StatusCode::ACCEPTED,
@@ -123,6 +138,7 @@ mod tests {
             secret: Arc::new(SecretString::from(SECRET)),
             jobs,
             db: Db::open_in_memory().unwrap(),
+            health: Arc::new(Health::new(jiff::Timestamp::now()).0),
         };
         (router(state), rx)
     }

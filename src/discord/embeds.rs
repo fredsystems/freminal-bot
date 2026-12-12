@@ -265,7 +265,7 @@ pub fn whoami_embed(
     let mut embed = CreateEmbed::new()
         .title(format!("Linked to {login}"))
         .url(format!("https://github.com/{login}"))
-        .colour(0x0058_65F2);
+        .colour(ACCENT);
     match stats {
         None => {
             embed = embed.description("Your contributions have not been counted yet.");
@@ -300,6 +300,110 @@ pub fn whoami_embed(
     } else {
         "Public shoutouts: off (/shoutouts to change)"
     }))
+}
+
+/// One line of `/help`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelpEntry {
+    /// With the slash and any subcommand: `/layout check`.
+    pub usage: String,
+    pub description: String,
+    pub admin: bool,
+}
+
+/// The command list, for `/help` and the pinned message. Admin commands are
+/// listed only when `show_admin` is set.
+pub fn help_embed(entries: &[HelpEntry], show_admin: bool) -> CreateEmbed {
+    let line = |e: &HelpEntry| format!("`{}`: {}", e.usage, e.description);
+    let everyone: Vec<String> = entries.iter().filter(|e| !e.admin).map(line).collect();
+    let mut embed = CreateEmbed::new()
+        .title("freminal-bot commands")
+        .colour(ACCENT)
+        .description(everyone.join("\n"))
+        .footer(CreateEmbedFooter::new(
+            "Replies are only visible to you. Run commands in this channel.",
+        ));
+    if show_admin {
+        let admin: Vec<String> = entries.iter().filter(|e| e.admin).map(line).collect();
+        if !admin.is_empty() {
+            embed = embed.field("Admin", truncate(&admin.join("\n"), FIELD_LIMIT), false);
+        }
+    }
+    embed
+}
+
+const ACCENT: u32 = 0x0058_65F2;
+
+/// Discord's `<t:...:R>` markup: a timestamp each client shows relative to
+/// its own clock, so "3 minutes ago" keeps counting without edits.
+fn relative(ts: jiff::Timestamp) -> String {
+    format!("<t:{}:R>", ts.as_second())
+}
+
+/// The status board message.
+pub fn status_embed(
+    snap: &crate::health::Snapshot,
+    tracked_posts: u64,
+    linked_users: u64,
+    now: jiff::Timestamp,
+) -> CreateEmbed {
+    let discord = if snap.connected {
+        snap.latency.map_or_else(
+            || "🟢 Connected".to_owned(),
+            |latency| format!("🟢 Connected ({} ms)", latency.as_millis()),
+        )
+    } else {
+        format!("🔴 Disconnected since {}", relative(snap.connection_since))
+    };
+    let reconcile = snap.last_reconcile.as_ref().map_or_else(
+        || "not yet".to_owned(),
+        |o| match &o.result {
+            Ok(summary) => format!("✅ {} ({summary})", relative(o.at)),
+            Err(error) => format!("❌ {}: {}", relative(o.at), truncate(error, 300)),
+        },
+    );
+    let webhook = snap.last_webhook.as_ref().map_or_else(
+        || "none yet".to_owned(),
+        |(at, event)| format!("{} (`{event}`)", relative(*at)),
+    );
+    let mut embed = CreateEmbed::new()
+        .title("freminal-bot status")
+        .colour(if snap.connected {
+            0x002D_A44E
+        } else {
+            0x00CF_222E
+        })
+        .description(format!(
+            "Last updated {}. If this is more than ~10 minutes old, the bot is down.",
+            relative(now)
+        ))
+        .field("Discord", discord, true)
+        .field("Version", snap.version, true)
+        .field("Started", relative(snap.started), true)
+        .field("Last reconcile", reconcile, false)
+        .field(
+            "Webhooks",
+            format!("{} received; last {webhook}", snap.webhooks),
+            false,
+        )
+        .field(
+            "Jobs",
+            format!("{} done, {} failed", snap.jobs_ok, snap.jobs_failed),
+            true,
+        )
+        .field(
+            "Tracking",
+            format!("{tracked_posts} posts, {linked_users} linked users"),
+            true,
+        );
+    if let Some((at, error)) = &snap.last_error {
+        embed = embed.field(
+            "Last error",
+            format!("{}: {}", relative(*at), truncate(error, 500)),
+            false,
+        );
+    }
+    embed
 }
 
 #[cfg(test)]
@@ -415,6 +519,65 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert_ne!(a, d);
+    }
+
+    fn entries() -> Vec<HelpEntry> {
+        vec![
+            HelpEntry {
+                usage: "/link".into(),
+                description: "Link GitHub".into(),
+                admin: false,
+            },
+            HelpEntry {
+                usage: "/resync".into(),
+                description: "Re-sync".into(),
+                admin: true,
+            },
+        ]
+    }
+
+    #[test]
+    fn help_hides_admin_commands_unless_asked() {
+        let public = json(&help_embed(&entries(), false));
+        assert_eq!(public["description"], "`/link`: Link GitHub");
+        assert_eq!(field(&public, "Admin"), None);
+        let admin = json(&help_embed(&entries(), true));
+        assert_eq!(field(&admin, "Admin"), Some("`/resync`: Re-sync"));
+    }
+
+    fn snapshot() -> crate::health::Snapshot {
+        let (health, _rx) = crate::health::Health::new(jiff::Timestamp::from_second(1000).unwrap());
+        health.snapshot()
+    }
+
+    #[test]
+    fn status_shows_connection_and_activity() {
+        let now = jiff::Timestamp::from_second(2000).unwrap();
+        let mut snap = snapshot();
+        let down = json(&status_embed(&snap, 3, 1, now));
+        assert_eq!(
+            field(&down, "Discord"),
+            Some("🔴 Disconnected since <t:1000:R>")
+        );
+        assert_eq!(field(&down, "Last reconcile"), Some("not yet"));
+        assert_eq!(field(&down, "Tracking"), Some("3 posts, 1 linked users"));
+        assert_eq!(field(&down, "Last error"), None);
+        assert!(down["description"].as_str().unwrap().contains("<t:2000:R>"));
+
+        snap.connected = true;
+        snap.latency = Some(std::time::Duration::from_millis(42));
+        snap.last_reconcile = Some(crate::health::Outcome {
+            at: now,
+            result: Err("GitHub said no".into()),
+        });
+        snap.last_error = Some((now, "boom".into()));
+        let up = json(&status_embed(&snap, 3, 1, now));
+        assert_eq!(field(&up, "Discord"), Some("🟢 Connected (42 ms)"));
+        assert_eq!(
+            field(&up, "Last reconcile"),
+            Some("❌ <t:2000:R>: GitHub said no")
+        );
+        assert_eq!(field(&up, "Last error"), Some("<t:2000:R>: boom"));
     }
 
     #[test]

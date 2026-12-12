@@ -104,6 +104,13 @@ pub fn review_activity(action: ReviewAction, review: &Review) -> Option<Activity
     })
 }
 
+/// Whether an issue gets a forum post. Issues opened by bots (Renovate's
+/// dependency dashboard, for one) are tracking pages, not work to discuss.
+#[must_use]
+pub fn issue_gets_post(issue: &Issue) -> bool {
+    !issue.user.is_bot()
+}
+
 /// The GitHub user whose contribution counts an event may have changed.
 #[must_use]
 pub fn recount_target(kind: &EventKind) -> Option<u64> {
@@ -157,8 +164,15 @@ impl Worker {
                 Job::Recount { github_user_id } => format!("recount {github_user_id}"),
                 Job::RecountAll => "recount all".to_owned(),
             };
-            if let Err(e) = self.handle(job).await {
-                error!(job = %label, error = %error_chain(&e), "job failed");
+            let now = jiff::Timestamp::now;
+            match self.handle(job).await {
+                Ok(()) => self.app.health.record_job(Ok(()), now()),
+                Err(e) => {
+                    let chain = error_chain(&e);
+                    error!(job = %label, error = %chain, "job failed");
+                    self.app.health.note(format!("❌ {label} failed: {chain}"));
+                    self.app.health.record_job(Err(chain), now());
+                }
             }
         }
         info!("work queue closed; worker stopping");
@@ -167,7 +181,17 @@ impl Worker {
     async fn handle(&self, job: Job) -> Result<(), WorkerError> {
         match job {
             Job::Event(event) => self.event(*event).await,
-            Job::Reconcile => self.reconcile().await,
+            Job::Reconcile => {
+                let result = self.reconcile().await;
+                self.app.health.record_reconcile(
+                    match &result {
+                        Ok(summary) => Ok(summary.clone()),
+                        Err(e) => Err(error_chain(e)),
+                    },
+                    jiff::Timestamp::now(),
+                );
+                result.map(|_| ())
+            }
             Job::Recount { github_user_id } => self.recount(github_user_id).await,
             Job::RecountAll => {
                 for link in self.app.db.all_links().await? {
@@ -237,7 +261,9 @@ impl Worker {
                 if issue.is_pull_request() {
                     return Ok(());
                 }
-                if matches!(action, IssueAction::Deleted | IssueAction::Transferred) {
+                if !issue_gets_post(&issue)
+                    || matches!(action, IssueAction::Deleted | IssueAction::Transferred)
+                {
                     self.forums.remove(ItemKind::Issue, issue.number).await?;
                 } else {
                     let view = self.issue_view(&issue).await?;
@@ -297,13 +323,20 @@ impl Worker {
     /// Repairs anything missed while the bot was down: posts every open item,
     /// updates posts for items closed meanwhile, and announces the latest
     /// releases. Individual failures are logged and skipped.
-    async fn reconcile(&self) -> Result<(), WorkerError> {
+    async fn reconcile(&self) -> Result<String, WorkerError> {
         info!("reconciling with GitHub");
         let github = &self.app.github;
 
         let open_issues = github.open_issues().await?;
         let open_numbers: HashSet<u64> = open_issues.iter().map(|i| i.number).collect();
         for issue in &open_issues {
+            if !issue_gets_post(issue) {
+                // Also clears a post made before bot issues were skipped.
+                if let Err(e) = self.forums.remove(ItemKind::Issue, issue.number).await {
+                    warn!(issue = issue.number, error = %error_chain(&e), "could not remove bot issue post");
+                }
+                continue;
+            }
             let view = self.issue_view(issue).await?;
             let result = match self.forums.sync(view, None).await {
                 Ok(()) => self.forums.keep_active(ItemKind::Issue, issue.number).await,
@@ -382,7 +415,11 @@ impl Worker {
             pulls = open_pulls.len(),
             "reconcile finished"
         );
-        Ok(())
+        Ok(format!(
+            "{} open issues, {} open pull requests",
+            open_issues.len(),
+            open_pulls.len()
+        ))
     }
 
     async fn recount(&self, github_user_id: u64) -> Result<(), WorkerError> {
@@ -558,6 +595,14 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn bot_issues_get_no_post() {
+        let mut issue = issue("open", None);
+        assert!(issue_gets_post(&issue));
+        issue.user = user("renovate[bot]");
+        assert!(!issue_gets_post(&issue));
     }
 
     #[test]
