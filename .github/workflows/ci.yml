@@ -36,6 +36,9 @@ jobs:
         env:
           # Lets the lychee link check use the GitHub API for github.com links.
           GITHUB_TOKEN: ${{ github.token }}
+          # no-commit-to-branch guards local commits. A push run checks out
+          # main itself, where it always fails and checks nothing.
+          SKIP: no-commit-to-branch
         run: nix develop --impure -c pre-commit run --all-files
       - name: Test
         run: nix develop --impure -c cargo test --locked
