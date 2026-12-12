@@ -531,6 +531,29 @@ pub fn merge_overwrites(have: &Overwrites, want: &Overwrites, manageable: u64) -
         .collect()
 }
 
+/// Bits the layout asks for that `merged` (what the bot can write) does not
+/// contain, per target: the changes that need a person.
+#[must_use]
+pub fn unreachable(want: &Overwrites, merged: &Overwrites) -> Vec<(Target, u64)> {
+    want.iter()
+        .filter_map(|(target, (wa, wd))| {
+            let (ma, md) = merged.get(target).copied().unwrap_or_default();
+            let missing = (wa & !ma) | (wd & !md);
+            (missing != 0).then_some((*target, missing))
+        })
+        .collect()
+}
+
+/// Whether the bot's role has an allow for Manage Permissions in these
+/// overwrites. Discord lets a bot set Manage Permissions in a channel's
+/// overwrites only then (or when it is an administrator).
+#[must_use]
+pub fn has_bot_manage(overwrites: &Overwrites, bot_role: Option<u64>) -> bool {
+    bot_role
+        .and_then(|bot| overwrites.get(&Target::Role(bot)))
+        .is_some_and(|(allow, _)| allow & Permissions::MANAGE_ROLES.bits() != 0)
+}
+
 /// A member's permissions under a set of overwrites, following Discord's
 /// order: base, then `@everyone`, then the member's roles (denies before
 /// allows), then the member's own overwrite.
@@ -911,6 +934,22 @@ name = "stray"
             overwrite_drift(&have, &merge_overwrites(&have, &have, manageable)),
             Vec::<Drift>::new()
         );
+    }
+
+    #[test]
+    fn unreachable_lists_what_the_bot_cannot_write() {
+        let manage = Permissions::MANAGE_ROLES.bits();
+        let want: Overwrites = [
+            (Target::Role(1), (view() | manage, 0)),
+            (Target::Role(2), (0, send())),
+        ]
+        .into_iter()
+        .collect();
+        let merged = merge_overwrites(&Overwrites::new(), &want, view() | send());
+        assert_eq!(unreachable(&want, &merged), vec![(Target::Role(1), manage)]);
+        assert!(has_bot_manage(&want, Some(1)));
+        assert!(!has_bot_manage(&want, Some(2)));
+        assert!(!has_bot_manage(&want, None));
     }
 
     #[test]

@@ -81,6 +81,20 @@ that category's channels, and Manage Channels and Manage Permissions to edit
 the category at all. If a category's overwrites deny those to the bot, give
 the bot's role an allow for them by hand once.
 
+What a layout change can do, all tested against a live server: create
+categories and channels, change any channel's permissions and topic, rename a
+channel (`renamed_from`), and move it to another category. What it does not
+do: delete anything (an entry removed from the file is simply no longer
+managed), or change a channel's type (a text channel listed as a forum makes
+a new forum next to it). Permissions the bot cannot set, either because its
+role lacks them or because Discord lets only a person grant Manage
+Permissions, are named per channel in the report, and the rest is still
+applied.
+
+To change the layout: edit `layout.toml`, run
+`LAYOUT_FILE=layout.toml freminal-bot --check-layout` to see exactly what
+will happen, release and deploy, then run `/layout apply`.
+
 ## How it works
 
 GitHub delivers webhooks to `POST /github/webhook`. The handler checks the

@@ -13,8 +13,8 @@ use tracing::{info, warn};
 use super::DiscordError;
 use crate::layout::{
     ChannelKind, Drift, Existing, Layout, Overwrites, Purpose, RoleDirectory, Target,
-    channel_drift, effective_permissions, match_layout, merge_overwrites, overwrite_drift,
-    permission_names,
+    channel_drift, effective_permissions, has_bot_manage, match_layout, merge_overwrites,
+    overwrite_drift, permission_names, unreachable,
 };
 
 /// What a layout run should do.
@@ -260,15 +260,55 @@ struct Pass<'a> {
 }
 
 impl Pass<'_> {
-    /// The permission bits the bot may write in overwrites: those it holds.
-    /// Discord rejects any change to a bit the bot lacks server-wide.
-    const fn manageable(&self) -> u64 {
-        let base = self.inspection.bot_base;
-        if base & Permissions::ADMINISTRATOR.bits() != 0 {
-            u64::MAX
-        } else {
-            base
+    const fn is_admin(&self) -> bool {
+        self.inspection.bot_base & Permissions::ADMINISTRATOR.bits() != 0
+    }
+
+    /// The permission bits the bot may write in one channel's (or
+    /// category's) overwrites, given the overwrites it has now. Discord
+    /// rejects any change to a bit the bot lacks server-wide, and to Manage
+    /// Permissions unless the bot's role already has it allowed there.
+    fn manageable(&self, have: &Overwrites) -> u64 {
+        if self.is_admin() {
+            return u64::MAX;
         }
+        let base = self.inspection.bot_base;
+        if has_bot_manage(have, self.inspection.directory.bot) {
+            base
+        } else {
+            base & !Permissions::MANAGE_ROLES.bits()
+        }
+    }
+
+    /// Writable overwrites for `want`, reporting what cannot be written.
+    fn plan(
+        &self,
+        report: &mut Report,
+        label: &str,
+        have: &Overwrites,
+        want: &Overwrites,
+    ) -> Overwrites {
+        let merged = merge_overwrites(have, want, self.manageable(have));
+        for (target, bits) in unreachable(want, &merged) {
+            let who = match target {
+                Target::Role(id) => self
+                    .inspection
+                    .names
+                    .get(&id)
+                    .map_or_else(|| format!("role {id}"), |n| format!("role {n}")),
+                Target::Member(id) => format!("member <@{id}>"),
+            };
+            let reason = if bits & Permissions::MANAGE_ROLES.bits() != 0 {
+                "Discord lets only a person grant Manage Permissions, or the bot where its role already has it allowed"
+            } else {
+                "the bot's role does not have them"
+            };
+            report.errors.push(format!(
+                "{label}: cannot set {} for {who} ({reason}); set it by hand or give the bot's role the permission",
+                permission_names(bits)
+            ));
+        }
+        merged
     }
 }
 
@@ -431,7 +471,7 @@ impl ServerLayout {
         if let Some(&id) = pass.matches.categories.get(&ci) {
             let editable = self.check_category_permissions(pass, report, ci, want.as_ref(), id);
             if editable && let (Some(want), Some(have)) = (&want, pass.by_id.get(&id)) {
-                let want = &merge_overwrites(&have.overwrites, want, pass.manageable());
+                let want = &pass.plan(report, &label, &have.overwrites, want);
                 let drift = overwrite_drift(&have.overwrites, want);
                 if !drift.is_empty() {
                     let described = drift
@@ -458,7 +498,7 @@ impl ServerLayout {
         }
         let mut builder = CreateChannel::new(category.name.clone()).kind(ChannelType::Category);
         if let Some(want) = &want {
-            let want = merge_overwrites(&Overwrites::new(), want, pass.manageable());
+            let want = pass.plan(report, &label, &Overwrites::new(), want);
             builder = builder.permissions(to_serenity(&want));
         }
         if ci == 0 {
@@ -523,8 +563,10 @@ impl ServerLayout {
             return true;
         };
         let effective = bot_in(overwrites);
+        // Bits the bot lacks server-wide are reported once, as role
+        // permissions; here only what this category itself withholds.
         let needed = category.channel_permissions() | Permissions::MANAGE_ROLES.bits();
-        let missing = needed & !effective;
+        let missing = needed & !effective & inspection.bot_base;
         if missing != 0 {
             report.errors.push(format!(
                 "category {}: the bot lacks {} inside this category, so it cannot set them on its \
@@ -559,7 +601,7 @@ impl ServerLayout {
             .get(&(ci, hi))
             .and_then(|id| pass.by_id.get(id))
         {
-            let full = merge_overwrites(&have.overwrites, &want, pass.manageable());
+            let full = pass.plan(report, &label, &have.overwrites, &want);
             let drift = channel_drift(channel, &full, parent.map(ChannelId::get), have);
             let want = full;
             if !drift.is_empty() {
@@ -591,7 +633,7 @@ impl ServerLayout {
             report.missing.push(label);
             None
         } else {
-            let want = merge_overwrites(&Overwrites::new(), &want, pass.manageable());
+            let want = pass.plan(report, &label, &Overwrites::new(), &want);
             let mut builder = CreateChannel::new(channel.name.clone())
                 .kind(channel_type(channel.kind))
                 .permissions(to_serenity(&want));
