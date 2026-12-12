@@ -319,7 +319,9 @@ async fn run_layout(ctx: Context<'_>, mode: Mode) -> Result<(), Error> {
     let app = ctx.data();
     let report = app.layout.run(mode).await?;
     *app.channels.write().await = report.channels;
-    if mode == Mode::Apply && (!report.created.is_empty() || !report.fixed.is_empty()) {
+    // Every apply is logged, including one that only failed: the reply is
+    // visible to the invoker alone.
+    if mode == Mode::Apply {
         app.health.note(format!(
             "🛠️ /layout apply by {}: {}",
             ctx.author().name,
