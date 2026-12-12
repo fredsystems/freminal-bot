@@ -69,13 +69,17 @@ renames it on the server instead of creating a duplicate.
 
 At startup the bot creates whatever is missing and only reports drift, so a
 change made by hand is never silently reverted. `/layout apply` resets every
-listed channel to the file. To see the report without running the bot (safe
-next to a running instance), run `freminal-bot --check-layout`.
+listed channel to the file. `freminal-bot --check-layout` prints the report
+and `--apply-layout` applies it, then exit; both use only the REST API, so
+they are safe next to a running instance.
 
-Discord only lets the bot grant or deny permissions its own role has; the
-report lists any the role is missing. Newer permissions such as
-`PIN_MESSAGES` are set correctly but are not compared in drift checks,
-because the Discord library cannot read them back.
+Discord rejects any change to a permission the bot's role does not hold, so
+bits the bot lacks are left as they are on the server and ignored by drift
+checks; the report lists permissions the layout needs that the role is
+missing. Inside a category, the bot also needs every permission it sets on
+that category's channels, and Manage Channels and Manage Permissions to edit
+the category at all. If a category's overwrites deny those to the bot, give
+the bot's role an allow for them by hand once.
 
 ## How it works
 
